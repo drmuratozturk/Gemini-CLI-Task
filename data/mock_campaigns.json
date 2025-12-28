@@ -1,0 +1,37 @@
+[
+  {
+    "id": "CEPTETEB-001",
+    "title": "CEPTETEB'lilere Özel %1.99 Faizli İhtiyaç Kredisi",
+    "category": "Krediler",
+    "description": "CEPTETEB Mobil'den hızlıca başvurabileceğiniz ihtiyaç kredisi ile tüm nakit ihtiyaçlarınızı anında karşılayın. %1.99'dan başlayan faiz oranları ve 36 aya varan vade seçenekleri ile hayallerinizi ertelemeyin. Kefilsiz, şartsız ve masrafsız kredi fırsatını kaçırmayın. Başvurmak için CEPTETEB Mobil'deki 'Krediler' menüsünü ziyaret edebilirsiniz.",
+    "keywords": ["ihtiyaç kredisi", "faiz oranı", "vade", "nakit", "mobil başvuru"]
+  },
+  {
+    "id": "CEPTETEB-002",
+    "title": "Yeni CEPTETEB'lilere Özel Hoş Geldin Faizi",
+    "category": "Mevduat ve Yatırım",
+    "description": "CEPTETEB ailesine yeni katılan müşterilerimiz için tanışmaya özel hoş geldin faiz oranları sunuyoruz. Birikimlerinizi avantajlı faiz oranlarıyla değerlendirmek için hemen CEPTETEB'li olun. %45'e varan tanışma faizi ile birikimleriniz değer kazansın. Detaylı bilgi ve hesap açılışı için mobil uygulamamızı kullanabilirsiniz.",
+    "keywords": ["hoş geldin faizi", "mevduat", "birikim", "yeni müşteri", "hesap açılışı"]
+  },
+  {
+    "id": "CEPTETEB-003",
+    "title": "Kira Ödemelerinizde %10 İade Fırsatı",
+    "category": "Kart Kampanyaları",
+    "description": "CEPTETEB Kredi Kartı'nız ile yapacağınız kira ödemelerinizde %10, toplamda 250 TL'ye varan iade kazanın. Kampanyaya katılmak için 'KIRA' yazıp 4663'e SMS gönderebilirsiniz. Kampanya aylık kira ödemeleri için geçerlidir ve her ay tekrarlanır.",
+    "keywords": ["kira", "iade", "cashback", "kredi kartı", "harcama"]
+  },
+  {
+    "id": "CEPTETEB-004",
+    "title": "E-ticaret Harcamalarınızda 50 TL Bonus",
+    "category": "Kart Kampanyaları",
+    "description": "CEPTETEB Kredi Kartı'nız ile tek seferde yapacağınız 500 TL ve üzeri e-ticaret harcamanıza anında 50 TL bonus kazanın. Kampanya tüm online alışveriş sitelerinde geçerlidir. Ayda 4 defa faydalanarak toplamda 200 TL bonus kazanabilirsiniz.",
+    "keywords": ["e-ticaret", "online alışveriş", "bonus", "indirim", "kredi kartı"]
+  },
+  {
+    "id": "CEPTETEB-005",
+    "title": "CEPTETEB Marifetli Hesap ile Gecelik Kazanın",
+    "category": "Mevduat ve Yatırım",
+    "description": "Birikimleriniz Marifetli Hesap ile gecelik vadeli mevduat faiz oranları üzerinden her gün değerlenir. Alt limit olmadan para yatırıp çekebilir, birikimlerinizi dilediğiniz gibi yönetebilirsiniz. Marifetli Hesap ile paranız geceleri de çalışır, siz de kazanırsınız.",
+    "keywords": ["marifetli hesap", "gecelik faiz", "vadeli mevduat", "birikim", "yatırım"]
+  }
+]

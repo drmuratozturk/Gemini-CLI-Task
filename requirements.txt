@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+python-multipart
+# STT
+openai-whisper
+soundfile
+# RAG
+sentence-transformers
+chromadb
+# Util
+pydantic
+# LLM
+google-generativeai
+# Testing
+pytest
+requests

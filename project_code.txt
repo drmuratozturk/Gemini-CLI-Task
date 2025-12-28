@@ -1,0 +1,730 @@
+========================================
+FILE: app/main.py
+========================================
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from pydantic import BaseModel
+from typing import List, Dict, Any
+from contextlib import asynccontextmanager
+import shutil
+import os
+import chromadb
+
+# Import application modules
+from app.stt.service import transcribe_audio
+from app.rag import service as rag_service
+
+# --- Dependency for ChromaDB ---
+# This setup allows us to easily override the dependency for testing
+def get_chroma_client():
+    # In a real-world scenario, you might have more complex logic here,
+    # like getting a client from a connection pool.
+    # For testing, we will override this function to yield an in-memory client.
+    return app.state.chroma_client
+
+# --- Lifespan Management ---
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Handle application startup and shutdown events.
+    """
+    # Startup: Initialize the persistent ChromaDB client and index the data.
+    print("Application startup: Initializing ChromaDB Persistent Client...")
+    persistent_client = chromadb.PersistentClient(path="chroma_data")
+    app.state.chroma_client = persistent_client
+    
+    print("Indexing campaign data...")
+    rag_service.index_campaigns(client=app.state.chroma_client)
+    
+    print("Application startup complete.")
+    yield
+    # Shutdown: Clean up resources if needed.
+    print("Application shutdown.")
+    app.state.chroma_client = None
+
+# --- FastAPI App Initialization ---
+app = FastAPI(
+    title="TEBARF AI Engineer Case Study",
+    description="An integrated STT and RAG service for CEPTETEB campaigns.",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+# --- Pydantic Models ---
+class TranscriptionResponse(BaseModel):
+    text: str
+    language: str
+
+class RAGQueryRequest(BaseModel):
+    query: str
+    top_k: int = 3
+
+class RAGSearchResult(BaseModel):
+    documents: List[str]
+    metadatas: List[Dict[str, Any]]
+    generated_response: str
+
+class STTRAGResponse(RAGSearchResult):
+    transcribed_query: str
+
+# --- API Endpoints ---
+@app.get("/")
+def read_root():
+    return {"message": "Welcome to the STT-RAG Integration Service"}
+
+# --- Integrated STT-RAG Endpoint ---
+@app.post("/api/v1/stt-rag/query", response_model=STTRAGResponse)
+async def stt_rag_query_endpoint(
+    file: UploadFile = File(...),
+    chroma_client: chromadb.Client = Depends(get_chroma_client)
+):
+    temp_dir = "temp_audio_integrated"
+    os.makedirs(temp_dir, exist_ok=True)
+    temp_file_path = os.path.join(temp_dir, file.filename)
+
+    try:
+        with open(temp_file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        
+        stt_result = transcribe_audio(temp_file_path)
+        transcribed_text = stt_result.get("text")
+
+        if not transcribed_text or not transcribed_text.strip():
+            raise HTTPException(status_code=400, detail="Audio could not be transcribed or resulted in empty text.")
+
+        rag_results = rag_service.search_campaigns(
+            client=chroma_client, 
+            query=transcribed_text, 
+            n_results=3
+        )
+        
+        return STTRAGResponse(
+            transcribed_query=transcribed_text,
+            documents=rag_results["documents"],
+            metadatas=rag_results["metadatas"],
+            generated_response=rag_results["generated_response"]
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"An integrated query error occurred: {str(e)}")
+    finally:
+        if os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir)
+
+# --- Individual Service Endpoints (for debugging and granular access) ---
+@app.post("/api/v1/stt/transcribe", response_model=TranscriptionResponse, tags=["Individual Services"])
+async def transcribe_audio_endpoint(file: UploadFile = File(...)):
+    temp_dir = "temp_audio_stt"
+    os.makedirs(temp_dir, exist_ok=True)
+    temp_file_path = os.path.join(temp_dir, file.filename)
+    try:
+        with open(temp_file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        result = transcribe_audio(temp_file_path)
+        return TranscriptionResponse(text=result.get("text", ""), language=result.get("language", "unknown"))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"An error occurred during transcription: {str(e)}")
+    finally:
+        if os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir)
+
+@app.post("/api/v1/rag/search", response_model=RAGSearchResult, tags=["Individual Services"])
+def search_campaigns_endpoint(
+    request: RAGQueryRequest,
+    chroma_client: chromadb.Client = Depends(get_chroma_client)
+):
+    try:
+        results = rag_service.search_campaigns(
+            client=chroma_client, 
+            query=request.query, 
+            n_results=request.top_k
+        )
+        return RAGSearchResult(
+            documents=results["documents"],
+            metadatas=results["metadatas"],
+            generated_response=results["generated_response"]
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"An error occurred during search: {str(e)}")
+
+========================================
+FILE: app/rag/service.py
+========================================
+import json
+import chromadb
+from sentence_transformers import SentenceTransformer
+from functools import lru_cache
+from typing import List, Dict, Any
+
+from app.llm.gemini_service import GeminiModel, get_gemini_api_key
+
+DATA_PATH = "data/mock_campaigns.json"
+COLLECTION_NAME = "campaigns"
+
+@lru_cache(maxsize=1)
+def get_embedding_model():
+    """Loads and caches the SentenceTransformer model."""
+    print("Loading SentenceTransformer model...")
+    model = SentenceTransformer('all-MiniLM-L6-v2')
+    print("SentenceTransformer model loaded.")
+    return model
+
+@lru_cache(maxsize=1)
+def get_gemini_model():
+    """Loads and caches the Gemini model."""
+    print("Loading Gemini model...")
+    api_key = get_gemini_api_key()
+    model = GeminiModel(api_key=api_key)
+    print("Gemini model loaded.")
+    return model
+
+def load_campaign_data():
+    """Loads campaign data from the JSON file."""
+    with open(DATA_PATH, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+def index_campaigns(client: chromadb.Client, force_reindex: bool = False):
+    """
+    Loads, chunks, embeds, and indexes the campaign data into the provided ChromaDB client.
+    - client: An instance of a ChromaDB client.
+    - force_reindex: If True, it will delete the old collection and re-index.
+    """
+    model = get_embedding_model()
+
+    if force_reindex:
+        try:
+            client.delete_collection(name=COLLECTION_NAME)
+            print(f"Deleted existing collection: {COLLECTION_NAME}")
+        except Exception as e:
+            print(f"Could not delete collection (it might not exist yet): {e}")
+
+    collection = client.get_or_create_collection(name=COLLECTION_NAME)
+    
+    if collection.count() > 0 and not force_reindex:
+        print("Campaigns already indexed. Skipping.")
+        return
+
+    print("Starting campaign indexing...")
+    campaigns = load_campaign_data()
+    
+    documents, metadatas, ids = [], [], []
+    for campaign in campaigns:
+        doc_content = f"Başlık: {campaign['title']}. Açıklama: {campaign['description']}"
+        documents.append(doc_content)
+        metadatas.append({'id': campaign['id'], 'title': campaign['title'], 'category': campaign['category']})
+        ids.append(campaign['id'])
+
+    collection.add(documents=documents, metadatas=metadatas, ids=ids)
+    print(f"Successfully indexed {len(ids)} campaigns.")
+
+def generate_response_from_documents(query: str, documents: List[str]) -> str:
+    """
+    Generates a response from the provided documents using the Gemini model.
+    """
+    if not documents:
+        return "İlgili bir kampanya bulunamadı."
+
+    context = "\n".join(documents)
+    prompt = f"""
+    You are a helpful assistant for CEPTETEB. Your task is to answer the user's query based on the provided campaign information.
+
+    User Query: "{query}"
+
+    Campaign Information:
+    {context}
+
+    Based on the campaign information, please provide a clear and concise answer to the user's query. If the information is not sufficient to answer the query, please state that.
+    """
+    
+    gemini_model = get_gemini_model()
+    response = gemini_model.generate_text(prompt)
+    return response
+
+def search_campaigns(client: chromadb.Client, query: str, n_results: int = 3):
+    """
+    Searches for campaigns using the provided ChromaDB client and generates a response.
+    - client: An instance of a ChromaDB client.
+    - query: The user's question.
+    - n_results: The number of top results to return.
+    """
+    model = get_embedding_model()
+    collection = client.get_collection(name=COLLECTION_NAME)
+    
+    query_embedding = model.encode([query]).tolist()
+    
+    results = collection.query(query_embeddings=query_embedding, n_results=n_results)
+    
+    documents = results.get("documents", [[]])[0]
+    metadatas = results.get("metadatas", [[]])[0]
+
+    generated_response = generate_response_from_documents(query, documents)
+
+    return {
+        "documents": documents,
+        "metadatas": metadatas,
+        "generated_response": generated_response,
+    }
+
+========================================
+FILE: app/llm/__init__.py
+========================================
+
+
+========================================
+FILE: app/llm/gemini_service.py
+========================================
+import os
+import google.generativeai as genai
+from typing import List, Dict, Any
+
+def get_gemini_api_key():
+    return os.environ.get("GEMINI_API_KEY")
+
+class GeminiModel:
+    def __init__(self, api_key: str, model_name: str = "gemini-pro"):
+        if not api_key:
+            raise ValueError("Gemini API key is required.")
+        self.api_key = api_key
+        self.model_name = model_name
+        self._setup_gemini_config()
+
+    def _setup_gemini_config(self):
+        genai.configure(api_key=self.api_key)
+
+    def generate_text(self, prompt: str, generation_config: Dict[str, Any] = None) -> str:
+        model = genai.GenerativeModel(self.model_name)
+        if generation_config:
+            response = model.generate_content(prompt, generation_config=generation_config)
+        else:
+            response = model.generate_content(prompt)
+        return response.text
+
+    def generate_text_from_messages(self, messages: List[Dict[str, str]], generation_config: Dict[str, Any] = None) -> str:
+        model = genai.GenerativeModel(self.model_name)
+        if generation_config:
+            response = model.generate_content(messages, generation_config=generation_config)
+        else:
+            response = model.generate_content(messages)
+        return response.text
+
+========================================
+FILE: app/stt/service.py
+========================================
+import whisper
+import os
+from functools import lru_cache
+
+# @lru_cache, modelin sadece bir kere yüklenmesini sağlar.
+@lru_cache(maxsize=1)
+def get_model():
+    """
+    Loads the Whisper model and caches it.
+    Using 'base' model as it's a good balance of speed and accuracy.
+    """
+    print("Loading Whisper model...")
+    model = whisper.load_model("base")
+    print("Whisper model loaded.")
+    return model
+
+def transcribe_audio(audio_path: str) -> dict:
+    """
+    Transcribes the audio file at the given path using the Whisper model.
+
+    Args:
+        audio_path: The file path to the audio file.
+
+    Returns:
+        A dictionary containing the transcription result.
+    """
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Audio file not found at {audio_path}")
+
+    model = get_model()
+    
+    print(f"Transcribing audio file: {audio_path}")
+    result = model.transcribe(audio_path)
+    print("Transcription complete.")
+    
+    return result
+
+========================================
+FILE: data/mock_campaigns.json
+========================================
+[
+  {
+    "id": "CEPTETEB-001",
+    "title": "CEPTETEB'lilere Özel %1.99 Faizli İhtiyaç Kredisi",
+    "category": "Krediler",
+    "description": "CEPTETEB Mobil'den hızlıca başvurabileceğiniz ihtiyaç kredisi ile tüm nakit ihtiyaçlarınızı anında karşılayın. %1.99'dan başlayan faiz oranları ve 36 aya varan vade seçenekleri ile hayallerinizi ertelemeyin. Kefilsiz, şartsız ve masrafsız kredi fırsatını kaçırmayın. Başvurmak için CEPTETEB Mobil'deki 'Krediler' menüsünü ziyaret edebilirsiniz.",
+    "keywords": ["ihtiyaç kredisi", "faiz oranı", "vade", "nakit", "mobil başvuru"]
+  },
+  {
+    "id": "CEPTETEB-002",
+    "title": "Yeni CEPTETEB'lilere Özel Hoş Geldin Faizi",
+    "category": "Mevduat ve Yatırım",
+    "description": "CEPTETEB ailesine yeni katılan müşterilerimiz için tanışmaya özel hoş geldin faiz oranları sunuyoruz. Birikimlerinizi avantajlı faiz oranlarıyla değerlendirmek için hemen CEPTETEB'li olun. %45'e varan tanışma faizi ile birikimleriniz değer kazansın. Detaylı bilgi ve hesap açılışı için mobil uygulamamızı kullanabilirsiniz.",
+    "keywords": ["hoş geldin faizi", "mevduat", "birikim", "yeni müşteri", "hesap açılışı"]
+  },
+  {
+    "id": "CEPTETEB-003",
+    "title": "Kira Ödemelerinizde %10 İade Fırsatı",
+    "category": "Kart Kampanyaları",
+    "description": "CEPTETEB Kredi Kartı'nız ile yapacağınız kira ödemelerinizde %10, toplamda 250 TL'ye varan iade kazanın. Kampanyaya katılmak için 'KIRA' yazıp 4663'e SMS gönderebilirsiniz. Kampanya aylık kira ödemeleri için geçerlidir ve her ay tekrarlanır.",
+    "keywords": ["kira", "iade", "cashback", "kredi kartı", "harcama"]
+  },
+  {
+    "id": "CEPTETEB-004",
+    "title": "E-ticaret Harcamalarınızda 50 TL Bonus",
+    "category": "Kart Kampanyaları",
+    "description": "CEPTETEB Kredi Kartı'nız ile tek seferde yapacağınız 500 TL ve üzeri e-ticaret harcamanıza anında 50 TL bonus kazanın. Kampanya tüm online alışveriş sitelerinde geçerlidir. Ayda 4 defa faydalanarak toplamda 200 TL bonus kazanabilirsiniz.",
+    "keywords": ["e-ticaret", "online alışveriş", "bonus", "indirim", "kredi kartı"]
+  },
+  {
+    "id": "CEPTETEB-005",
+    "title": "CEPTETEB Marifetli Hesap ile Gecelik Kazanın",
+    "category": "Mevduat ve Yatırım",
+    "description": "Birikimleriniz Marifetli Hesap ile gecelik vadeli mevduat faiz oranları üzerinden her gün değerlenir. Alt limit olmadan para yatırıp çekebilir, birikimlerinizi dilediğiniz gibi yönetebilirsiniz. Marifetli Hesap ile paranız geceleri de çalışır, siz de kazanırsınız.",
+    "keywords": ["marifetli hesap", "gecelik faiz", "vadeli mevduat", "birikim", "yatırım"]
+  }
+]
+
+========================================
+FILE: tests/test_main.py
+========================================
+from fastapi.testclient import TestClient
+from app.main import app, get_chroma_client
+from app.rag import service as rag_service
+import pytest
+import chromadb
+import os
+import wave
+import struct
+from unittest.mock import patch
+
+# --- Fixtures ---
+
+@pytest.fixture(scope="module")
+def test_client():
+    """Create a TestClient for the application."""
+    with TestClient(app) as client:
+        yield client
+
+@pytest.fixture(scope="function")
+def chroma_client_fixture():
+    """
+    Sets up an in-memory ChromaDB client for a test, overriding the app's dependency.
+    """
+    client = chromadb.Client()
+    rag_service.index_campaigns(client=client, force_reindex=True)
+    app.dependency_overrides[get_chroma_client] = lambda: client
+    yield client
+    app.dependency_overrides.clear()
+
+@pytest.fixture(scope="module")
+def dummy_audio_file():
+    """
+    Generates a silent dummy WAV file for testing uploads.
+    """
+    filename = "test_silent.wav"
+    with wave.open(filename, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b'\x00\x00' * 16000) # 1 second of silence
+    yield filename
+    os.remove(filename)
+
+# --- Test Cases ---
+
+def test_read_root(test_client):
+    response = test_client.get("/")
+    assert response.status_code == 200
+    assert response.json() == {"message": "Welcome to the STT-RAG Integration Service"}
+
+# --- RAG Endpoint Tests ---
+def test_rag_search_valid_query(test_client, chroma_client_fixture):
+    response = test_client.post("/api/v1/rag/search", json={"query": "ihtiyaç kredisi"})
+    assert response.status_code == 200
+    data = response.json()
+    assert "documents" in data
+    assert len(data["documents"]) > 0
+    assert "kredi" in data["documents"][0].lower()
+
+def test_rag_search_invalid_body(test_client, chroma_client_fixture):
+    response = test_client.post("/api/v1/rag/search", json={"text": "some query"})
+    assert response.status_code == 422
+
+# --- Audio Endpoint Tests with Mocking ---
+
+@patch('app.main.transcribe_audio')
+def test_stt_transcribe_endpoint(mock_transcribe_audio, test_client, dummy_audio_file):
+    """Test the STT endpoint with a mocked transcription service."""
+    mock_transcribe_audio.return_value = {"text": "Bu bir test metnidir.", "language": "tr"}
+
+    with open(dummy_audio_file, "rb") as audio:
+        files = {"file": (dummy_audio_file, audio, "audio/wav")}
+        response = test_client.post("/api/v1/stt/transcribe", files=files)
+    
+    assert response.status_code == 200
+    data = response.json()
+    assert data["text"] == "Bu bir test metnidir."
+    assert data["language"] == "tr"
+    mock_transcribe_audio.assert_called_once()
+
+@patch('app.main.transcribe_audio')
+def test_stt_rag_integrated_endpoint(mock_transcribe_audio, test_client, dummy_audio_file, chroma_client_fixture):
+    """Test the integrated STT-RAG endpoint with a mocked transcription service."""
+    mock_transcribe_audio.return_value = {"text": "kira ödemeleri için kampanya var mı", "language": "tr"}
+
+    with open(dummy_audio_file, "rb") as audio:
+        files = {"file": (dummy_audio_file, audio, "audio/wav")}
+        response = test_client.post("/api/v1/stt-rag/query", files=files)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["transcribed_query"] == "kira ödemeleri için kampanya var mı"
+    assert len(data["documents"]) > 0
+    assert "kira" in data["documents"][0].lower()
+    mock_transcribe_audio.assert_called_once()
+
+
+========================================
+FILE: requirements.txt
+========================================
+fastapi
+uvicorn[standard]
+python-multipart
+# STT
+openai-whisper
+soundfile
+# RAG
+sentence-transformers
+chromadb
+# Util
+pydantic
+# LLM
+google-generativeai
+# Testing
+pytest
+requests
+
+========================================
+FILE: Dockerfile
+========================================
+# Stage 1: Base Image
+FROM python:3.9-slim
+
+# Set the working directory inside the container
+WORKDIR /app
+
+# Install system dependencies
+# ffmpeg is required by openai-whisper for audio processing
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg
+
+# Copy the requirements file first to leverage Docker's layer caching
+COPY ./requirements.txt /app/requirements.txt
+
+# Install Python dependencies
+# Using --no-cache-dir to reduce image size
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy the rest of the application source code
+COPY ./app /app/app
+COPY ./data /app/data
+
+# Expose the port the app runs on
+EXPOSE 8000
+
+# Command to run the application
+# Use --host 0.0.0.0 to make it accessible from outside the container
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+========================================
+FILE: README.md
+========================================
+# STT-RAG Entegrasyon Projesi
+
+Bu proje, TEBARF AI Engineer Case Study kapsamında geliştirilmiş bir Speech-to-Text (STT) ve Retrieval-Augmented Generation (RAG) entegrasyonudur. Servis, sesli komutları metne çevirir ve bu metni kullanarak CEPTETEB kampanyaları hakkında bilgi verir.
+
+## Özellikler
+
+- **Konuşmadan Metne (STT):** Ses dosyalarını metne çevirir (`openai-whisper` kullanarak).
+- **Bilgi Çıkarımı (RAG):** Metin tabanlı sorguları, kampanya veri havuzunda anlamsal olarak arar ve en alakalı sonuçları döndürür (`sentence-transformers` ve `ChromaDB` kullanarak).
+- **Entegre Sorgu:** Sesli sorguları kabul eder, metne çevirir ve kampanya bilgisiyle yanıtlar.
+- **RESTful API:** Tüm bu işlevleri sunan, `FastAPI` ile oluşturulmuş, dokümante edilmiş bir API.
+- **Konteynerizasyon:** `Docker` ile kolayca kurulup çalıştırılabilir.
+- **Test Edilmiş:** `pytest` ile yazılmış birim ve entegrasyon testleri.
+
+## Kullanılan Teknolojiler
+
+- **Backend:** Python, FastAPI
+- **STT Modeli:** `openai-whisper`
+- **RAG Teknolojileri:**
+  - Embedding: `sentence-transformers`
+  - Vektör Veritabanı: `ChromaDB`
+- **Test:** `pytest`
+- **Konteynerizasyon:** `Docker`
+
+## Kurulum ve Çalıştırma
+
+### Lokal Kurulum
+
+1.  **Sanal Ortam Oluşturun:**
+    ```bash
+    python -m venv venv
+    source venv/bin/activate  # Windows için: venv\Scripts\activate
+    ```
+
+2.  **Bağımlılıkları Yükleyin:**
+    ```bash
+    pip install -r requirements.txt
+    ```
+    *Not: `openai-whisper` kütüphanesi, sisteminizde `ffmpeg`'in yüklü olmasını gerektirir.*
+
+3.  **Uygulamayı Başlatın:**
+    `uvicorn` ASGI sunucusu ile uygulamayı başlatın. Modellerin ilk çalıştırmada indirilmesi zaman alabilir.
+    ```bash
+    uvicorn app.main:app --reload
+    ```
+    Uygulama artık `http://127.0.0.1:8000` adresinde çalışıyor olacaktır.
+
+### Docker ile Çalıştırma
+
+Sisteminizde Docker'ın yüklü olduğundan emin olun.
+
+1.  **Docker İmajını Oluşturun:**
+    ```bash
+    docker build -t stt-rag-app .
+    ```
+
+2.  **Docker Konteynerini Çalıştırın:**
+    ```bash
+    docker run -p 8000:8000 --name stt-rag-container stt-rag-app
+    ```
+    Uygulama artık `http://localhost:8000` adresinde çalışıyor olacaktır.
+
+## Testleri Çalıştırma
+
+Projenin ana dizinindeyken aşağıdaki komutu çalıştırarak testleri başlatabilirsiniz:
+```bash
+python -m pytest -v
+```
+
+## API Endpoint\'leri
+
+### 1. Entegre STT-RAG Sorgusu
+
+Sesli bir sorgu göndererek doğrudan kampanya sonuçlarını alır.
+
+- **URL:** `/api/v1/stt-rag/query`
+- **Metot:** `POST`
+- **Body:** `form-data` -> `file`: (bir ses dosyası, örn. `soru.mp3`)
+
+**Örnek `curl` İsteği:**
+```bash
+curl -X POST -F "file=@kredi_sorusu.mp3" http://127.0.0.1:8000/api/v1/stt-rag/query
+```
+
+**Örnek Yanıt:**
+```json
+{
+  "transcribed_query": "nakit ihtiyacım için kredi var mı",
+  "documents": [
+    "Başlık: CEPTETEB'lilere Özel %1.99 Faizli İhtiyaç Kredisi. Açıklama: CEPTETEB Mobil'den hızlıca başvurabileceğiniz ihtiyaç kredisi ile tüm nakit ihtiyaçlarınızı anında karşılayın..."
+  ],
+  "metadatas": [
+    {
+      "id": "CEPTETEB-001",
+      "title": "CEPTETEB'lilere Özel %1.99 Faizli İhtiyaç Kredisi",
+      "category": "Krediler"
+    }
+  ]
+}
+```
+
+### 2. Sadece Metin Arama (RAG)
+
+Metin tabanlı bir sorgu ile arama yapar.
+
+- **URL:** `/api/v1/rag/search`
+- **Metot:** `POST`
+- **Body:** `raw (json)`
+
+**Örnek `curl` İsteği:**
+```bash
+curl -X POST -H "Content-Type: application/json" \
+-d '{"query": "yatırım seçenekleri"}' \
+http://127.0.0.1:8000/api/v1/rag/search
+```
+
+### 3. Sadece Ses Transkripsiyonu (STT)
+
+Bir ses dosyasını metne çevirir.
+
+- **URL:** `/api/v1/stt/transcribe`
+- **Metot:** `POST`
+- **Body:** `form-data` -> `file`: (bir ses dosyası)
+
+**Örnek `curl` İsteği:**
+```bash
+curl -X POST -F "file=@test.mp3" http://127.0.0.1:8000/api/v1/stt/transcribe
+```
+
+========================================
+FILE: proje_gunlugu.txt
+========================================
+# Proje Günlüğü: Gemini CLI ile Etkileşimli Geliştirme ve Entegrasyon
+
+Bu doküman, Gemini CLI aracılığıyla mevcut bir projenin nasıl analiz edildiğini, hatalarının ayıklandığını, çalışır hale getirildiğini ve yeni özelliklerle nasıl geliştirildiğini adım adım anlatmaktadır.
+
+## 1. Aşama: Proje Analizi ve Kurulum Düzeltmeleri
+
+### İlk Analiz ve `conductor:setup` Hatası
+Proje ile ilk etkileşim, `conductor:setup` komutuyla başladı. Bu komutun sistem tarafından tanınmadığı görüldü. Bu durum, projenin standart dışı bir kurulum süreci olabileceğini veya "conductor" adında bir eklentinin/ aracın eksik olduğunu düşündürdü.
+
+### Çözüm: `README.md` ve Proje Dosyalarının İncelenmesi
+`conductor:setup` komutunun başarısız olması üzerine, projenin kurulum ve çalıştırma adımlarını anlamak için `README.md`, `proje_gunlugu.txt` ve `project_code.txt` dosyaları incelendi. `README.md` dosyasında, projenin bir Python sanal ortamı (`venv`) kullanılarak kurulduğu ve `uvicorn` ile çalıştırıldığı belirtiliyordu. "conductor:setup" komutunun aslında projenin kurulum ve çalıştırma adımlarını temsil eden bir kavram olduğu anlaşıldı.
+
+### Bağımlılık Kurulumu ve Hataların Giderilmesi
+1.  **Sanal Ortamın Aktifleştirilmesi:** `README.md` dosyasındaki talimatlara göre `venv\Scripts\activate` komutu ile sanal ortam aktifleştirilmeye çalışıldı.
+2.  **`pip` Hatası:** Sanal ortam aktifken bile `pip install -r requirements.txt` komutu, sistemdeki global Python kurulumunu kullanmaya çalıştığı için hata verdi.
+3.  **Doğrudan `pip` Kullanımı:** Bu sorunu aşmak için, sanal ortam içindeki `pip.exe` doğrudan yolu (`venv\Scripts\pip.exe install -r requirements.txt`) ile çağrılarak bağımlılıkların doğru bir şekilde kurulması sağlandı. Tüm bağımlılıkların zaten kurulu olduğu görüldü.
+
+### Uygulamanın Başlatılması
+Bağımlılıklar doğrulandıktan sonra, `venv\Scripts\uvicorn.exe app.main:app --reload` komutu ile FastAPI uygulaması başarıyla başlatıldı. `--reload` parametresi sayesinde, kodda yapılacak değişikliklerin sunucuyu yeniden başlatmadan otomatik olarak algılanması sağlandı.
+
+## 2. Aşama: `conductor:implement` ve Gemini Entegrasyonu
+
+### Gereksinimlerin Tespiti
+`conductor:implement` komutu ve `gemini extensions install` komutu ile birlikte sağlanan kod parçacıkları, kullanıcının projeye yeni bir özellik eklemek istediğini gösteriyordu. Kod parçacıklarının `GeminiModel`, `google-generativeai` gibi Gemini API'ye özgü bileşenler içermesi, hedefin mevcut RAG (Retrieval-Augmented Generation) sistemini Gemini'nin dil modeliyle geliştirmek olduğu sonucunu ortaya çıkardı.
+
+### Planlama ve Gerçekleştirim
+Onaylanan plan doğrultusunda aşağıdaki adımlar izlendi:
+1.  `app/llm/gemini_service.py` modülü oluşturuldu ve `GeminiModel` sınıfı eklendi.
+2.  `google-generativeai` kütüphanesi `requirements.txt` dosyasına eklendi ve kuruldu.
+3.  `app/rag/service.py` dosyası, ChromaDB'den gelen sonuçları Gemini'ye göndererek daha anlamlı bir yanıt üretmesi için güncellendi.
+4.  `app/main.py` dosyasındaki Pydantic modelleri ve API endpoint'leri, Gemini tarafından üretilen yanıtı da içerecek şekilde düzenlendi.
+
+## 3. Aşama: Hata Ayıklama ve Sunucuyu Çalıştırma
+
+### Problem: Siteye Erişilemiyor
+Tüm entegrasyonlar yapıldıktan sonra, kullanıcı `http://127.0.0.1:8000` adresine erişemediğini bildirdi ("bağlanmayı reddetti" hatası).
+
+### Kök Neden Analizi
+1.  **Hatalı Sunucu Başlatma:** İlk denemede `uvicorn` sunucusunun bir `SyntaxError` (yazım hatası) nedeniyle hiç başlamadığı tespit edildi. `app/main.py` dosyasında `search_campaigns_endpoint` fonksiyonunun adı yanlışlıkla `search_campaigns_.endpoint` olarak yazılmıştı.
+2.  **Port Kontrolü:** Hata düzeltildikten sonra sorun devam edince, `netstat -ano | findstr :8000` komutu ile 8000 portunun dinlemede olup olmadığı kontrol edildi. Komutun çıktısı boştu, yani sunucu hala çalışmıyordu.
+3.  **Arka Plan Süreci Sorunu:** Sunucuyu başlatan komutun (`uvicorn app.main:app --reload`) bir süre sonra zaman aşımına uğrayarak kapandığı anlaşıldı.
+
+### Çözüm
+1.  **Yazım Hatasının Düzeltilmesi:** `app/main.py` dosyasındaki `search_campaigns_.endpoint` ismi `search_campaigns_endpoint` olarak düzeltildi.
+2.  **Arka Planda Çalıştırma:** Sunucunun sürekli çalışmasını sağlamak için, PowerShell'e uyumlu `Start-Process -NoNewWindow venv\Scripts\python.exe -ArgumentList "-m uvicorn app.main:app --host 0.0.0.0 --port 8000"` komutu kullanıldı.
+
+Bu adımlardan sonra sunucu başarıyla başlatıldı ve kullanıcı Firefox tarayıcısı üzerinden siteye erişebildiğini doğruladı.
+
+## 4. Aşama: Arayüz Açıklaması ve Projenin Tamamlanması
+
+### Arayüz Sorusu
+Kullanıcı, tarayıcıda sadece ham JSON verisi gördüğünü belirterek projede başka bir arayüz olup olmadığını sordu.
+
+### Açıklama ve Yönlendirme
+Projenin bir son kullanıcı arayüzü olmayan bir "backend servisi" olduğu açıklandı. API'yi interaktif olarak test etmek için FastAPI'nin otomatik oluşturduğu dökümantasyon arayüzünün (`http://127.0.0.1:8000/docs`) kullanılabileceği belirtildi.
+
+Bu son açıklama ile proje, kullanıcının tüm istekleri karşılanmış, hataları ayıklanmış ve çalışır durumda olacak şekilde tamamlandı.
